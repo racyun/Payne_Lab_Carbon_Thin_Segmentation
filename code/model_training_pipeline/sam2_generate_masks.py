@@ -88,7 +88,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--img_dir", type=Path, default=DEFAULT_IMG_DIR)
     p.add_argument("--mask_dir", type=Path, default=DEFAULT_MASK_DIR)
     p.add_argument("--images", nargs="*", default=None,
-                   help="Image filenames to process. Default: the first --n_images files.")
+                   help="Image filenames to process. Default: --n_images files evenly spaced through the folder.")
     p.add_argument("--n_images", type=int, default=4)
     p.add_argument("--model", choices=sorted(MODEL_CFGS), default="large")
     p.add_argument("--checkpoint", type=Path, required=True, help="Path to the matching sam2.1_*.pt file.")
@@ -437,13 +437,21 @@ def main() -> None:
     (out_dir / "regions").mkdir(parents=True, exist_ok=True)
     (out_dir / "panels").mkdir(parents=True, exist_ok=True)
 
-    paths = (
-        [args.img_dir / n for n in args.images] if args.images
-        else sorted(p for p in args.img_dir.iterdir() if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".tif", ".tiff"})[:args.n_images]
+    available = sorted(
+        p for p in args.img_dir.iterdir()
+        if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".tif", ".tiff"} and (args.mask_dir / f"{p.stem}.png").exists()
     )
-    missing = [p.name for p in paths if not p.exists()]
-    if missing:
-        raise SystemExit(f"Not found in {args.img_dir}: {missing}")
+    print(f"{len(available)} images in {args.img_dir} have a matching mask in {args.mask_dir}")
+    if args.images:
+        paths = [args.img_dir / n for n in args.images]
+        missing = [p.name for p in paths if p not in available]
+        if missing:
+            raise SystemExit(f"Not found (or no matching mask): {missing}\nFirst few available: {[p.name for p in available[:10]]}")
+    else:
+        # Evenly spaced across the sorted list, so the sample spans different sections/sources.
+        idx = np.unique(np.linspace(0, len(available) - 1, min(args.n_images, len(available))).round().astype(int))
+        paths = [available[i] for i in idx]
+    print("Processing:", [p.name for p in paths])
     generator = None
     if not args.analyze_only:
         device = pick_device(args.device)
