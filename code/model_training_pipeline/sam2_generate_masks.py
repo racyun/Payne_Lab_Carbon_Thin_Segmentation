@@ -114,6 +114,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max_region_frac", type=float, default=0.4,
                    help="Drop masks covering more than this fraction of their tile (SAM 2's catch-all "
                    "matrix masks). Set to 1.0 to keep everything.")
+    p.add_argument("--keep_truncated", action="store_true",
+                   help="Keep masks cut off by an internal tile edge (only useful for grains larger "
+                   "than --overlap). Default: drop them, since they leave straight seams.")
     p.add_argument("--dedup_iou", type=float, default=0.6,
                    help="Drop a mask if it overlaps a kept mask from another tile at this IoU.")
     p.add_argument("--min_grain_area", type=int, default=200,
@@ -218,7 +221,7 @@ def generate_regions(img: np.ndarray, generator, args: argparse.Namespace) -> li
         on_cuda = next(generator.predictor.model.parameters()).device.type == "cuda"
         with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=on_cuda):
             masks = generator.generate(sub)
-        n_large = 0
+        n_large = n_trunc = 0
         for m in masks:
             # SAM 2 tends to return one "everything else" mask per tile covering the matrix
             # (micrite + cement + background). It's clipped to the tile, so it produces
@@ -234,6 +237,12 @@ def generate_regions(img: np.ndarray, generator, args: argparse.Namespace) -> li
                 (x0 == 0 and tx > 0) or (y0 == 0 and ty > 0)
                 or (x1 == tw and tx + tw < W) or (y1 == th and ty + th < H)
             )
+            # A mask cut by an internal tile edge is either a grain that a neighboring tile
+            # sees whole (overlap >= grain size) or a band of matrix; both are better dropped
+            # than kept with a straight edge.
+            if truncated and not args.keep_truncated:
+                n_trunc += 1
+                continue
             candidates.append({
                 "box": (x0 + tx, y0 + ty, x1 + tx, y1 + ty),
                 "bits": bits,
@@ -243,7 +252,8 @@ def generate_regions(img: np.ndarray, generator, args: argparse.Namespace) -> li
                 "tile": ti,
             })
         print(f"    tile {ti + 1}/{n_tiles} at ({tx},{ty}): {len(masks)} masks "
-              f"({n_large} dropped as > {args.max_region_frac:.0%} of tile), {time.time() - t0:.1f}s")
+              f"({n_large} dropped as > {args.max_region_frac:.0%} of tile, {n_trunc} cut by tile edge), "
+              f"{time.time() - t0:.1f}s")
     print(f"    {len(candidates)} raw masks from {n_tiles} tiles in {time.time() - t_all:.0f}s")
     return merge_across_tiles(candidates, args.dedup_iou)
 
