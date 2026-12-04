@@ -4,9 +4,9 @@ SAM 2 sanity check: run the automatic mask generator on labeled carbonate images
 measure how well its class-agnostic regions line up with the ground-truth masks.
 
 What it does per image:
-  1. Tiles the image (optionally rescaled by --scale) and runs SAM2AutomaticMaskGenerator
-     on each tile. Masks cut off by an internal tile border are flagged "truncated";
-     duplicates across overlapping tiles are removed.
+  1. Runs SAM2AutomaticMaskGenerator on the image (optionally rescaled by --scale) in its
+     multi-crop mode: one whole-image pass plus zoomed crops (--tiling amg, default).
+     Catch-all matrix masks larger than --max_region_frac of the image are dropped.
   2. Caches the merged regions to <out_dir>/regions/<stem>.npz so later stages
      (DINO fusion, region classifier) can reuse them without re-running SAM 2.
   3. Compares regions to the GT mask:
@@ -99,6 +99,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--scale", type=float, default=1.0,
                    help="Rescale images before tiling (0.5 = half resolution, 4x fewer tiles). Images are "
                    "never shrunk so their short side drops below --tile.")
+    p.add_argument("--tiling", choices=["amg", "manual"], default="amg",
+                   help="amg: SAM 2's built-in multi-crop mode (one whole-image pass, so large objects "
+                   "are seen whole, plus zoomed crops for small grains; crop-edge masks are discarded "
+                   "and duplicates merged by SAM 2). manual: this script's fixed 1024 tiles, which "
+                   "cannot see objects larger than --overlap whole.")
+    p.add_argument("--crop_n_layers", type=int, default=1,
+                   help="amg tiling: 1 = whole image + 2x2 crops; 2 = also 4x4 crops (for full-res images).")
+    p.add_argument("--crop_overlap_ratio", type=float, default=512 / 1500)
     p.add_argument("--tile", type=int, default=1024)
     p.add_argument("--overlap", type=int, default=256)
     # SAM2AutomaticMaskGenerator settings.
@@ -151,6 +159,9 @@ def build_generator(args: argparse.Namespace, device: torch.device):
         box_nms_thresh=args.box_nms_thresh,
         min_mask_region_area=args.min_mask_region_area,
         use_m2m=args.use_m2m,
+        crop_n_layers=args.crop_n_layers if args.tiling == "amg" else 0,
+        crop_overlap_ratio=args.crop_overlap_ratio,
+        crop_nms_thresh=args.box_nms_thresh,
         output_mode="binary_mask",
     )
 
@@ -208,6 +219,8 @@ def tight_crop(seg: np.ndarray) -> tuple[int, int, int, int, np.ndarray] | None:
 
 
 def generate_regions(img: np.ndarray, generator, args: argparse.Namespace) -> list[dict]:
+    if args.tiling == "amg":
+        return generate_regions_amg(img, generator, args)
     H, W = img.shape[:2]
     stride = args.tile - args.overlap
     candidates: list[dict] = []
@@ -256,6 +269,37 @@ def generate_regions(img: np.ndarray, generator, args: argparse.Namespace) -> li
               f"{time.time() - t0:.1f}s")
     print(f"    {len(candidates)} raw masks from {n_tiles} tiles in {time.time() - t_all:.0f}s")
     return merge_across_tiles(candidates, args.dedup_iou)
+
+
+def generate_regions_amg(img: np.ndarray, generator, args: argparse.Namespace) -> list[dict]:
+    """One call on the whole image; SAM 2 handles the crops, crop-edge masks and cross-crop NMS."""
+    H, W = img.shape[:2]
+    t0 = time.time()
+    on_cuda = next(generator.predictor.model.parameters()).device.type == "cuda"
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=on_cuda):
+        masks = generator.generate(np.ascontiguousarray(img))
+    regions, n_large = [], 0
+    for m in masks:
+        # The whole-image pass returns catch-all matrix masks (micrite + cement + background).
+        if m["area"] > args.max_region_frac * H * W:
+            n_large += 1
+            continue
+        crop = tight_crop(m["segmentation"])
+        if crop is None:
+            continue
+        x0, y0, x1, y1, bits = crop
+        regions.append({
+            "box": (x0, y0, x1, y1),
+            "bits": bits,
+            "area": int(bits.sum()),
+            "score": float(m["predicted_iou"] * m["stability_score"]),
+            "truncated": False,
+            "tile": 0,
+        })
+    n_crops = sum(4 ** i for i in range(args.crop_n_layers + 1))
+    print(f"    {len(masks)} masks from 1 whole-image pass + {n_crops - 1} crops "
+          f"({n_large} dropped as > {args.max_region_frac:.0%} of image), {time.time() - t0:.0f}s")
+    return regions
 
 
 def box_overlap(a: tuple, b: tuple) -> tuple[int, int, int, int] | None:
