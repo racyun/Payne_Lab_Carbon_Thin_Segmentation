@@ -66,7 +66,10 @@ CLASS_NAMES = (
     "watermark",
 )
 NUM_CLASSES = len(CLASS_NAMES)
-IGNORE_IDS = (11, 17)  # scale bar, watermark
+IGNORE_INDEX = 255
+# Scale bar, watermark, and ids >= NUM_CLASSES (remapped to IGNORE_INDEX in load_pair, as the
+# training pipeline does).
+IGNORE_IDS = (11, 17, IGNORE_INDEX)
 MATRIX_IDS = (0, 2, 3)  # background, micrite, cement: continuous "stuff", not discrete grains
 GRAIN_IDS = tuple(c for c in range(NUM_CLASSES) if c not in IGNORE_IDS + MATRIX_IDS)
 UNASSIGNED = 255
@@ -94,7 +97,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--checkpoint", type=Path, required=True, help="Path to the matching sam2.1_*.pt file.")
     p.add_argument("--device", default="auto", help="auto | cuda | mps | cpu")
     p.add_argument("--scale", type=float, default=1.0,
-                   help="Rescale images before tiling (0.5 = half resolution, 4x fewer tiles).")
+                   help="Rescale images before tiling (0.5 = half resolution, 4x fewer tiles). Images are "
+                   "never shrunk so their short side drops below --tile.")
     p.add_argument("--tile", type=int, default=1024)
     p.add_argument("--overlap", type=int, default=256)
     # SAM2AutomaticMaskGenerator settings.
@@ -150,16 +154,29 @@ def build_generator(args: argparse.Namespace, device: torch.device):
 # ---------------------------------------------------------------------------
 
 
-def load_pair(img_path: Path, mask_dir: Path, scale: float) -> tuple[np.ndarray, np.ndarray]:
+def load_pair(img_path: Path, mask_dir: Path, scale: float, min_side: int) -> tuple[np.ndarray, np.ndarray]:
+    """Load an image/mask pair, rescaled by `scale` but never shrunk so its short side drops
+    below `min_side` (one tile): small images are processed at native resolution."""
     img = Image.open(img_path).convert("RGB")
     gt = Image.open(mask_dir / f"{img_path.stem}.png")
     if gt.size != img.size:
         raise SystemExit(f"{img_path.name}: image {img.size} and mask {gt.size} differ.")
+    native = img.size
+    if scale < 1.0:
+        scale = min(1.0, max(scale, min_side / min(native)))
     if scale != 1.0:
         size = (round(img.width * scale), round(img.height * scale))
         img = img.resize(size, Image.Resampling.LANCZOS)
         gt = gt.resize(size, Image.Resampling.NEAREST)
-    return np.asarray(img), np.asarray(gt).astype(np.uint8)
+    print(f"    native size {native[0]}x{native[1]}, processed at scale {scale:.2f}")
+    gt = np.array(gt).astype(np.uint8)
+    oob = (gt >= NUM_CLASSES) & (gt != IGNORE_INDEX)
+    if oob.any():
+        ids, counts = np.unique(gt[oob], return_counts=True)
+        print(f"    WARNING: label ids {ids.tolist()} are outside 0–{NUM_CLASSES - 1} "
+              f"({oob.mean():.1%} of pixels); treating them as ignore.")
+        gt[oob] = IGNORE_INDEX
+    return np.array(img), gt
 
 
 def tile_starts(length: int, tile: int, stride: int) -> list[int]:
@@ -465,7 +482,7 @@ def main() -> None:
     per_image = []
     for path in paths:
         print(f"\n{path.name}")
-        img, gt = load_pair(path, args.mask_dir, args.scale)
+        img, gt = load_pair(path, args.mask_dir, args.scale, args.tile)
         cache = out_dir / "regions" / f"{path.stem}.npz"
         if args.analyze_only:
             regions, shape = load_regions(cache)
