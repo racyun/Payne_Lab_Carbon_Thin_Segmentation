@@ -111,6 +111,9 @@ def parse_args() -> argparse.Namespace:
                    help="Remove small holes/islands (pixels, at the processed scale).")
     p.add_argument("--use_m2m", action="store_true", help="Refine masks with one extra mask-to-mask pass.")
     # Merge / analysis.
+    p.add_argument("--max_region_frac", type=float, default=0.4,
+                   help="Drop masks covering more than this fraction of their tile (SAM 2's catch-all "
+                   "matrix masks). Set to 1.0 to keep everything.")
     p.add_argument("--dedup_iou", type=float, default=0.6,
                    help="Drop a mask if it overlaps a kept mask from another tile at this IoU.")
     p.add_argument("--min_grain_area", type=int, default=200,
@@ -215,7 +218,14 @@ def generate_regions(img: np.ndarray, generator, args: argparse.Namespace) -> li
         on_cuda = next(generator.predictor.model.parameters()).device.type == "cuda"
         with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=on_cuda):
             masks = generator.generate(sub)
+        n_large = 0
         for m in masks:
+            # SAM 2 tends to return one "everything else" mask per tile covering the matrix
+            # (micrite + cement + background). It's clipped to the tile, so it produces
+            # rectangular seams after merging, and it isn't a grain. Leave the matrix unassigned.
+            if m["area"] > args.max_region_frac * th * tw:
+                n_large += 1
+                continue
             crop = tight_crop(m["segmentation"])
             if crop is None:
                 continue
@@ -232,7 +242,8 @@ def generate_regions(img: np.ndarray, generator, args: argparse.Namespace) -> li
                 "truncated": bool(truncated),
                 "tile": ti,
             })
-        print(f"    tile {ti + 1}/{n_tiles} at ({tx},{ty}): {len(masks)} masks, {time.time() - t0:.1f}s")
+        print(f"    tile {ti + 1}/{n_tiles} at ({tx},{ty}): {len(masks)} masks "
+              f"({n_large} dropped as > {args.max_region_frac:.0%} of tile), {time.time() - t0:.1f}s")
     print(f"    {len(candidates)} raw masks from {n_tiles} tiles in {time.time() - t_all:.0f}s")
     return merge_across_tiles(candidates, args.dedup_iou)
 
@@ -553,7 +564,10 @@ def main() -> None:
         print(f"{r['class']:<18}{r['type']:<8}{r['coverage']:>7.2f}{r['oracle_iou']:>8.2f}{r['n_regions']:>9}"
               f"{r['mean_region_purity']:>8.2f}{r['gt_grains']:>8}{r['grain_recall@0.5']:>7.2f}{r['grain_recall@0.75']:>7.2f}")
     miou = np.mean([r["oracle_iou"] for r in rows])
+    grain_rows = [r for r in rows if r["type"] == "grain"]
     print(f"\nOracle mIoU (regions + perfect classifier, unassigned = wrong): {miou:.3f}")
+    if grain_rows:
+        print(f"Oracle mIoU, grain classes only: {np.mean([r['oracle_iou'] for r in grain_rows]):.3f}")
     print(f"Outputs in {out_dir}")
 
 
